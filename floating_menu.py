@@ -32,6 +32,7 @@ class FloatingMenu:
         self._pin_btn = None
         self._close_btn = None
         self._listbox = None
+        self._scrollbar = None
         self._items = []
         self._target_hwnd = None
 
@@ -39,6 +40,7 @@ class FloatingMenu:
         if self._root is not None:
             return
         self._root = tk.Toplevel()
+        self._root.withdraw()
         # Distinct from main window title so taskbar / second-instance activation finds the dashboard.
         self._root.title("Copasta — Phrases")
         app_icon.apply_window_icon(self._root)
@@ -69,11 +71,9 @@ class FloatingMenu:
             activestyle="none",
             highlightthickness=0,
         )
-        scroll = ttk.Scrollbar(list_frame)
+        self._scrollbar = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self._listbox.yview)
         self._listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        scroll.pack(side=tk.RIGHT, fill=tk.Y)
-        self._listbox.config(yscrollcommand=scroll.set)
-        scroll.config(command=self._listbox.yview)
+        self._listbox.config(yscrollcommand=self._scrollbar.set)
         self._bind_listbox(self._listbox, 0)
         # Draggable always
         top_frame.bind("<Button-1>", self._on_title_press)
@@ -99,6 +99,30 @@ class FloatingMenu:
             listbox.config(width=max(min_chars, max_text_px // char_px + 3))
         except Exception:
             logging.exception("Failed to fit listbox to content.")
+
+    def _fit_list_height(self, win, listbox, scrollbar, work_area):
+        """Size to whole rows using Tk's measured row height and window chrome."""
+        scrollbar.pack_forget()
+        listbox.config(height=1)
+        one_row = listbox.winfo_reqheight()
+        listbox.config(height=2)
+        row_height = max(1, listbox.winfo_reqheight() - one_row)
+        win.update_idletasks()
+        chrome = win.winfo_reqheight() - listbox.winfo_reqheight()
+        available = work_area[3] - work_area[1]
+        capacity = max(1, 1 + (available - chrome - one_row) // row_height)
+        count = listbox.size()
+        listbox.config(height=max(1, min(count, capacity)))
+        if count > capacity:
+            scrollbar.pack(side=tk.RIGHT, fill=tk.Y, before=listbox)
+        win.update_idletasks()
+        return win.winfo_reqwidth(), win.winfo_reqheight()
+
+    def _place_root(self, x, y):
+        work_area = self._get_monitor_rect(x, y)
+        width, height = self._fit_list_height(self._root, self._listbox, self._scrollbar, work_area)
+        x, y = self._clamp_window_pos(x, y, width, height, work_area)
+        self._root.geometry(f"{width}x{height}+{x}+{y}")
 
     def _bind_listbox(self, listbox, level):
         listbox.bind("<Button-1>", lambda e, lv=level: self._on_list_click(lv, e))
@@ -137,6 +161,8 @@ class FloatingMenu:
 
     def _on_title_release(self, event):
         # Don't save position when dragging - only keep it pinned at current location
+        if self._drag_started:
+            self._place_root(self._root.winfo_rootx(), self._root.winfo_rooty())
         self._drag_pos = None
         self._drag_started = False
 
@@ -356,6 +382,7 @@ class FloatingMenu:
         self._cancel_close_timer(level)
         self._close_cascades_from(level)
         win = tk.Toplevel(self._root)
+        win.withdraw()
         win.overrideredirect(True)
         win.attributes("-topmost", True)
         win.configure(bg="#222222", highlightthickness=1, highlightbackground="#444444")
@@ -364,7 +391,7 @@ class FloatingMenu:
         items = list(folder_item.get("children", []))
         lb = tk.Listbox(
             frame,
-            height=max(3, min(len(items), 15)),
+            height=1,
             width=26,
             font=("Segoe UI", 10 + self._font_offset()),
             bg="#2b2b2b",
@@ -374,7 +401,9 @@ class FloatingMenu:
             activestyle="none",
             highlightthickness=0,
         )
-        lb.pack(fill=tk.BOTH, expand=True)
+        scroll = ttk.Scrollbar(frame, orient=tk.VERTICAL, command=lb.yview)
+        lb.config(yscrollcommand=scroll.set)
+        lb.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
         texts = []
         for child in items:
             name = child.get("name") or ("New Folder" if child.get("type") == "folder" else "(no name)")
@@ -386,32 +415,24 @@ class FloatingMenu:
         win.bind("<Enter>", lambda e, lv=level: self._on_cascade_enter(lv, e))
         win.bind("<Leave>", lambda e, lv=level: self._on_cascade_leave(lv, e))
         self._cascade_levels[level] = {"win": win, "listbox": lb, "items": items}
-        win.update_idletasks()
         bbox = parent_listbox.bbox(row_idx)
-        if bbox:
-            # Align the first item in the cascade with the hovered row in the parent.
-            # Use the vertical center of the hovered row as the anchor point, then
-            # subtract how far the center of cascade item 0 sits below the window top.
-            row_center_y = parent_listbox.winfo_rooty() + bbox[1] + bbox[3] // 2
-            lb_bbox0 = lb.bbox(0)
-            if lb_bbox0:
-                item0_center_offset = lb.winfo_y() + lb_bbox0[1] + lb_bbox0[3] // 2
-            else:
-                item0_center_offset = 6  # fallback: frame padding only
-            row_y = row_center_y - item0_center_offset
-        else:
-            row_y = parent_win.winfo_rooty() + 30
-        w = win.winfo_reqwidth()
-        h = min(400, win.winfo_reqheight())
-        x_right = parent_win.winfo_rootx() + parent_win.winfo_width() - 1
-        x_left = parent_win.winfo_rootx() - w + 1
-        _ml, _mt, _mr, _mb = self._get_monitor_rect(x_right, row_y)
-        if x_right + w > _mr and x_left >= _ml:
+        parent_x = parent_win.winfo_rootx()
+        parent_width = parent_win.winfo_width()
+        row_y = parent_listbox.winfo_rooty() + (bbox[1] if bbox else 0)
+        work_area = self._get_monitor_rect(parent_x + parent_width // 2, row_y)
+        w, h = self._fit_list_height(win, lb, scroll, work_area)
+        # Account for the equally padded top and bottom of the cascade.
+        row_y -= (h - lb.winfo_reqheight()) // 2
+        x_right = parent_x + parent_width - 1
+        x_left = parent_x - w + 1
+        left, _, right, _ = work_area
+        if x_right + w > right and x_left >= left:
             x = x_left
         else:
             x = x_right
-        x, row_y = self._clamp_window_pos(x, row_y, w, h)
-        win.geometry("%dx%d+%d+%d" % (w, h, x, row_y))
+        x, row_y = self._clamp_window_pos(x, row_y, w, h, work_area)
+        win.geometry(f"{w}x{h}+{x}+{row_y}")
+        win.deiconify()
 
     def _run_phrase(self, phrase_item):
         self._cancel_preview_timer()
@@ -523,12 +544,13 @@ class FloatingMenu:
                 ]
 
             MONITOR_DEFAULTTONEAREST = 2
-            hmon = ctypes.windll.user32.MonitorFromPoint(
-                ctypes.wintypes.POINT(int(x), int(y)), MONITOR_DEFAULTTONEAREST
-            )
+            monitor_from_point = ctypes.windll.user32.MonitorFromPoint
+            monitor_from_point.restype = ctypes.wintypes.HMONITOR
+            hmon = monitor_from_point(ctypes.wintypes.POINT(int(x), int(y)), MONITOR_DEFAULTTONEAREST)
             info = _MONITORINFO()
             info.cbSize = ctypes.sizeof(_MONITORINFO)
-            ctypes.windll.user32.GetMonitorInfoW(hmon, ctypes.byref(info))
+            if not ctypes.windll.user32.GetMonitorInfoW(ctypes.wintypes.HMONITOR(hmon), ctypes.byref(info)):
+                raise ctypes.WinError()
             r = info.rcWork
             return (r.left, r.top, r.right, r.bottom)
         except Exception:
@@ -536,10 +558,10 @@ class FloatingMenu:
             sh = self._root.winfo_screenheight()
             return (0, 0, sw, sh)
 
-    def _clamp_window_pos(self, x, y, w, h):
+    def _clamp_window_pos(self, x, y, w, h, work_area=None):
         """Return (x, y) adjusted so a w×h window stays fully on the monitor
         that contains (x, y)."""
-        left, top, right, bottom = self._get_monitor_rect(x, y)
+        left, top, right, bottom = work_area or self._get_monitor_rect(x, y)
         x = max(left, min(x, right - w))
         y = max(top, min(y, bottom - h))
         return x, y
@@ -631,9 +653,6 @@ class FloatingMenu:
         self._populate_root()
         self._close_cascades_from(1)
         self._hide_preview()
-        n = len(self._items)
-        self._listbox.config(height=max(3, min(n, 20)))
-        self._root.update_idletasks()
         self._capture_target_window()
         settings = self._get_settings()
         if x is not None and y is not None:
@@ -655,10 +674,7 @@ class FloatingMenu:
                     px, py = self._get_mouse_screen_pos()
             except Exception:
                 px, py = 100, 100
-        w = self._root.winfo_reqwidth()
-        h = self._root.winfo_reqheight()
-        px, py = self._clamp_window_pos(px, py, w, h)
-        self._root.geometry("+%d+%d" % (px, py))
+        self._place_root(px, py)
         self._root.deiconify()
         self._root.lift()
         self._root.attributes("-topmost", True)
